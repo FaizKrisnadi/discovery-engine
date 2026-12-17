@@ -38,9 +38,9 @@ INA_LICENSE = ("INA annual report / portfolio page; quoted for research attribut
 AT_LICENSE = "AirTrunk website release; quoted for research attribution only"
 
 
-def _extract_fy24_pdf_text():
+def _pdf_text(path: Path) -> str:
     from pypdf import PdfReader
-    r = PdfReader(RAW / "jhb1_fy24_sustainability_pdf.pdf")
+    r = PdfReader(path)
     return "\n".join((p.extract_text() or "") for p in r.pages)
 
 
@@ -287,8 +287,8 @@ def main() -> None:
     d = build_dossier()
     (FINDINGS / "role_audit_matrix.json").write_text(json.dumps(d, ensure_ascii=False, indent=1))
     qv = {
-        INA25_REF: open("/tmp/ina_2025_ar_en.txt").read(),
-        INA24_REF: open("/tmp/ina_2024_ar_ind.txt").read(),
+        INA25_REF: _pdf_text(RAW / "role_audit_ina_2025_ar_en.pdf"),
+        INA24_REF: _pdf_text(RAW / "role_audit_ina_2024_ar_ind.pdf"),
         INAPORT_REF: _text("data/raw/role_audit_ina_portfolio.html"),
         AT23_REF: _text("data/raw/role_audit_airtrunk_2023.html"),
         ANALYSIS: json.dumps(d, ensure_ascii=False),

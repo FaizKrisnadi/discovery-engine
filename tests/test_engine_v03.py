@@ -320,3 +320,85 @@ def test_legacy_adjudication_history_disclosed_after_migration():
     # legacy rows: decided_at honestly NULL (unknown), sequence backfilled
     assert all(r[2] is not None for r in rows)
     assert any(r[1] is None for r in rows), "legacy authorship time must stay disclosed as unknown"
+
+
+# ---------- regression tests: CWD-independent snapshot verification & adjudication ordering ----------
+
+def test_verify_snapshots_resolves_repo_relative_paths_from_other_cwd(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    (repo / "data" / "processed").mkdir(parents=True)
+    (repo / "data" / "raw").mkdir(parents=True)
+    (repo / "pyproject.toml").write_text("[project]\nname='test'\n")
+    raw_ok = repo / "data" / "raw" / "ok.txt"
+    raw_bad = repo / "data" / "raw" / "bad.txt"
+    raw_ok.write_bytes(b"valid-bytes")
+    raw_bad.write_bytes(b"original-bytes")
+
+    eng = Engine(repo / "data" / "processed" / "engine.sqlite3")
+    pk_ok, _ = eng.record_source(SourceIn(source_ref="s-ok", raw_path=raw_ok), "r1")
+    pk_bad, _ = eng.record_source(SourceIn(source_ref="s-bad", raw_path=raw_bad), "r1")
+    eng.commit()
+
+    snap_ok = eng.conn.execute(
+        "SELECT snapshot_path FROM sources WHERE source_pk=?", (pk_ok,)).fetchone()[0]
+    snap_bad = eng.conn.execute(
+        "SELECT snapshot_path FROM sources WHERE source_pk=?", (pk_bad,)).fetchone()[0]
+    assert not Path(snap_ok).is_absolute() and not Path(snap_bad).is_absolute()
+
+    # Corrupt one retained snapshot on disk, then run verification from outside repo
+    (repo / snap_bad).write_bytes(b"tampered-bytes")
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    corrected = eng._verify_snapshots()
+    assert corrected == 1
+    assert eng.conn.execute(
+        "SELECT raw_retention, snapshot_path FROM sources WHERE source_pk=?", (pk_ok,)).fetchone() == (
+            "snapshot_retained", snap_ok)
+    assert eng.conn.execute(
+        "SELECT raw_retention, snapshot_path FROM sources WHERE source_pk=?", (pk_bad,)).fetchone() == (
+            "not_retained", None)
+
+
+def test_adjudicate_sorts_pair_and_history_handles_both_orders_and_null_sequences(tmp_path):
+    eng = Engine(tmp_path / "t.sqlite3")
+    ids = _mk_ids(eng, "A", "B")
+    lo, hi = sorted([ids["A"], ids["B"]])
+
+    # Insert legacy NULL-sequence rows with reversed pair order (hi, lo)
+    eng.conn.execute(
+        "INSERT INTO adjudications(adjudication_pk, entity_pk_a, entity_pk_b, decision, "
+        "decided_by, decided_at, sequence) VALUES ('leg1', ?, ?, 'same_entity', 'leg-1', NULL, NULL)",
+        (hi, lo))
+    eng.conn.execute(
+        "INSERT INTO adjudications(adjudication_pk, entity_pk_a, entity_pk_b, decision, "
+        "decided_by, decided_at, sequence) VALUES ('leg2', ?, ?, 'distinct_entities', 'leg-2', NULL, NULL)",
+        (hi, lo))
+
+    # Multiple NULL-sequence rows must follow ascending rowid (leg2 wins over leg1)
+    assert eng._operative_adjudications()[frozenset((lo, hi))] == "distinct_entities"
+    hist_legacy = eng.adjudication_history(hi, lo)
+    assert [h["decided_by"] for h in hist_legacy] == ["leg-1", "leg-2"]
+
+    # Calling adjudicate() with pk_a > pk_b must store canonical (lo, hi) and be visible
+    apk = eng.adjudicate(hi, lo, "same_entity", "reviewer-sorted")
+    stored_pair = eng.conn.execute(
+        "SELECT entity_pk_a, entity_pk_b FROM adjudications WHERE adjudication_pk=?", (apk,)).fetchone()
+    assert stored_pair == (lo, hi)
+    assert [h["decided_by"] for h in eng.adjudication_history(lo, hi)] == [
+        "leg-1", "leg-2", "reviewer-sorted"]
+    assert [h["decided_by"] for h in eng.adjudication_history(hi, lo)] == [
+        "leg-1", "leg-2", "reviewer-sorted"]
+    assert eng._operative_adjudications()[frozenset((lo, hi))] == "same_entity"
+
+
+def test_real_db_unsorted_adjudication_history_is_visible():
+    eng = Engine(DB)
+    pair = eng.conn.execute(
+        "SELECT entity_pk_a, entity_pk_b FROM adjudications WHERE entity_pk_a > entity_pk_b LIMIT 1"
+    ).fetchone()
+    if pair:
+        a, b = pair
+        assert eng.adjudication_history(a, b), "legacy unsorted pair rows must appear in history"
+        assert eng.adjudication_history(b, a) == eng.adjudication_history(a, b)

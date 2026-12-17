@@ -276,9 +276,12 @@ class Engine:
         for spk, ck, snap, details in self.conn.execute(
                 "SELECT source_pk, raw_checksum, snapshot_path, details_json FROM sources "
                 "WHERE snapshot_path IS NOT NULL").fetchall():
-            if not snap or not Path(snap).exists():
+            if not snap:
                 continue
-            if file_sha256(Path(snap)) != ck:
+            snap_path = self._resolve_stored_path(snap)
+            if not snap_path.exists():
+                continue
+            if file_sha256(snap_path) != ck:
                 note = ("snapshot backfill mismatch: retained bytes do not match the recorded "
                         "version checksum; original bytes were not captured before the live "
                         "file changed. Marked not_retained (corrected "
@@ -365,7 +368,7 @@ class Engine:
                 if basis in ("", "metadata_row", None):
                     self.conn.execute("UPDATE sources SET checksum_basis='file_bytes' "
                                       "WHERE source_pk=?", (spk,))
-                snap, ret = self._snapshot(Path(path), ck)
+                snap, ret = self._snapshot(self._resolve_stored_path(path), ck)
                 self.conn.execute("UPDATE sources SET snapshot_path=?, raw_retention=? "
                                   "WHERE source_pk=?", (snap, ret, spk))
             for ref, att_json in self.conn.execute(
@@ -475,9 +478,9 @@ class Engine:
         sequence (legacy rows with NULL sequence fall back to rowid order).
         Read-only. All historical decisions remain in the table."""
         operative: dict[frozenset, str] = {}
-        for seq, a, b, d in self.conn.execute(
-                "SELECT COALESCE(sequence, -rowid), entity_pk_a, entity_pk_b, decision "
-                "FROM adjudications ORDER BY COALESCE(sequence, -rowid)"):
+        for a, b, d in self.conn.execute(
+                "SELECT entity_pk_a, entity_pk_b, decision "
+                "FROM adjudications ORDER BY COALESCE(sequence, 0), rowid"):
             operative[frozenset((a, b))] = d
         return operative
 
@@ -488,8 +491,8 @@ class Engine:
         return [dict(zip(["decision", "decided_by", "decided_at", "sequence"], r))
                 for r in self.conn.execute(
                     "SELECT decision, decided_by, decided_at, sequence FROM adjudications "
-                    "WHERE entity_pk_a=? AND entity_pk_b=? "
-                    "ORDER BY COALESCE(sequence, -rowid)", (lo, hi))]
+                    "WHERE (entity_pk_a=? AND entity_pk_b=?) OR (entity_pk_a=? AND entity_pk_b=?) "
+                    "ORDER BY COALESCE(sequence, 0), rowid", (lo, hi, hi, lo))]
 
     def identity_resolution(self, entity_pk: str) -> dict:
         """READ-ONLY identity resolution. Returns the transitive same_entity
@@ -571,7 +574,7 @@ class Engine:
             "INSERT INTO adjudications(adjudication_pk, entity_pk_a, entity_pk_b, "
             "decision, basis_observation_pk, decided_by, decided_at, sequence) "
             "VALUES (?,?,?,?,?,?,?,?)",
-            (apk, pk_a, pk_b, decision, basis_obs, decided_by, decided_at, seq))
+            (apk, lo, hi, decision, basis_obs, decided_by, decided_at, seq))
         return apk
 
     # ---------- sources (raw-checksum versioning + immutable snapshots) ----------
@@ -613,6 +616,30 @@ class Engine:
                 snap.write_bytes(Path(raw_path).read_bytes())
         return self._repo_rel(snap), "snapshot_retained"
 
+    def _repo_root(self) -> Path | None:
+        resolved = self.db_path.resolve()
+        if len(resolved.parents) >= 3:
+            root = resolved.parents[2]
+            if (root / ".git").exists() or (root / "pyproject.toml").exists():
+                return root
+        return None
+
+    def _resolve_stored_path(self, p: str | Path) -> Path:
+        """Resolve a stored snapshot_path or raw_path against the anchored root
+        (self.db_path.resolve().parents[2]) rather than the process CWD."""
+        q = Path(p)
+        if q.is_absolute():
+            return q.resolve()
+        root = self._repo_root()
+        if root is not None:
+            return (root / q).resolve()
+        resolved_db = self.db_path.resolve()
+        if len(resolved_db.parents) >= 3:
+            cand = (resolved_db.parents[2] / q).resolve()
+            if cand.exists():
+                return cand
+        return q.resolve()
+
     def _repo_rel(self, p) -> str | None:
         """Store paths relative to the repo root (db_path's grandparent) so the
         committed database resolves on any machine, not just the checkout that
@@ -623,8 +650,8 @@ class Engine:
         if p is None:
             return None
         q = Path(p).resolve()
-        root = self.db_path.resolve().parents[2]
-        if (root / ".git").exists() or (root / "pyproject.toml").exists():
+        root = self._repo_root()
+        if root is not None:
             try:
                 return str(q.relative_to(root))
             except ValueError:

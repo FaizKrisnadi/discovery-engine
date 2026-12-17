@@ -491,3 +491,138 @@ def test_involved_view_404():
 def test_involved_view_never_asserts_completeness():
     status, _, body = _get("/involved/dayone-kabil-batam")
     assert "completeness of sources is NOT asserted" in body
+
+
+# ---------- regression tests: CWD-safe /raw, debug removal, case failure isolation, unquoting, conn close ----------
+
+def test_raw_route_resolves_relative_snapshot_from_other_cwd(tmp_path, monkeypatch):
+    conn = sqlite3.connect(f"file:{webapp.DB}?mode=ro", uri=True)
+    pk, snap = conn.execute(
+        "SELECT source_pk, snapshot_path FROM sources "
+        "WHERE raw_retention='snapshot_retained' AND snapshot_path IS NOT NULL LIMIT 1").fetchone()
+    conn.close()
+    assert not Path(snap).is_absolute()
+    monkeypatch.chdir(tmp_path)
+    status, ctype, body = _get(f"/raw/{pk}")
+    assert status == 200
+    assert ctype == "application/octet-stream"
+    assert body == (ROOT / snap).read_bytes()
+
+
+def test_involved_omits_debug_banner_and_escapes_path():
+    for case in ("airtrunk-jhb1", "dayone-ndp-batam"):
+        status, _, body = _get(f"/involved/{case}")
+        assert status == 200
+        assert "DEBUG matrix keys" not in body
+    status, _, body = _get("/involved/%3Cscript%3Ealert(1)%3C/script%3E")
+    assert status == 404
+    assert "<script>alert(1)</script>" not in body
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in body
+
+
+def test_case_page_isolates_access_failures_per_case():
+    _, _, gds_body = _get("/case/gds-nusajaya-ntp1")
+    assert "gds-services.com" in gds_body
+    assert "dayone.com/newsroom" not in gds_body
+    assert "blackstone.com" not in gds_body
+    assert "theasset.com" not in gds_body
+
+    _, _, kabil_body = _get("/case/dayone-kabil-batam")
+    assert "dayone.com/newsroom" in kabil_body
+    assert "gds-services.com" not in kabil_body
+    assert "blackstone.com" not in kabil_body
+    assert "theasset.com" not in kabil_body
+
+    _, _, vppa_body = _get("/case/airtrunk-jhb1-vppa")
+    assert "airtrunk.com/news/airtrunk-signs" in vppa_body
+    assert "gds-services.com" not in vppa_body
+    assert "dayone.com/newsroom" not in vppa_body
+    assert "blackstone.com" not in vppa_body
+
+
+def test_dispatch_url_unquotes_route_parameters(tmp_path, monkeypatch):
+    from discovery.engine import ClaimIn, SourceIn
+    db = tmp_path / "quoted.sqlite3"
+    eng = Engine(db)
+    eng.register_global_key("project:case with spaces", "project", "case with spaces",
+                            identifier="engine-case:case-with-spaces")
+    eng.record_source(SourceIn(source_ref="s1", raw_bytes_inline=b"hello"), "r1")
+    eng.ingest_claims([ClaimIn(
+        subject_key="project:case with spaces", subject_type="project",
+        predicate="HAS_RECORD_STATUS", object_literal="announced",
+        source_ref="s1", locator="l1", field="f1", quote="hello",
+        certainty="documented")], "r1")
+    eng.commit()
+    monkeypatch.setattr(webapp, "DB", db)
+
+    st, _, body = _get("/case/case%20with%20spaces")
+    assert st == 200 and "Case: case with spaces" in body
+    st2, _, body2 = _get("/involved/case%20with%20spaces")
+    assert st2 == 200 and "Who is involved? — case with spaces" in body2
+
+
+def test_routes_close_connections_including_early_returns(tmp_path, monkeypatch):
+    opened = 0
+    closed = 0
+    real_ro_conn = webapp._ro_conn
+
+    class TrackedConn:
+        def __init__(self, inner):
+            self._inner = inner
+        def execute(self, *args, **kwargs):
+            return self._inner.execute(*args, **kwargs)
+        def close(self):
+            nonlocal closed
+            closed += 1
+            return self._inner.close()
+
+    def tracked_ro_conn(db_path=None):
+        nonlocal opened
+        conn = real_ro_conn(db_path)
+        opened += 1
+        return TrackedConn(conn)
+
+    monkeypatch.setattr(webapp, "_ro_conn", tracked_ro_conn)
+    for path, q in [
+        ("/", {}),
+        ("/cases", {}),
+        ("/case/does-not-exist", {}),
+        ("/case/gds-nusajaya-ntp1", {}),
+        ("/orgs", {}),
+        ("/org/" + "0" * 64, {}),
+        ("/claim/" + "0" * 64, {}),
+        ("/involved/does-not-exist", {}),
+        ("/sources", {}),
+        ("/search", {"q": ["gds"]}),
+        ("/raw/" + "0" * 64, {}),
+    ]:
+        _get(path, q)
+
+    # Also test empty-table early returns on /cases and /orgs
+    empty_db = tmp_path / "empty.sqlite3"
+    Engine(empty_db).commit()
+    monkeypatch.setattr(webapp, "DB", empty_db)
+    assert _get("/cases")[0] == 200
+    assert _get("/orgs")[0] == 200
+
+    assert opened > 0 and opened == closed, f"leaked connections: opened={opened}, closed={closed}"
+
+
+def test_same_entity_closure_orders_by_sequence_matching_engine(tmp_path):
+    db = tmp_path / "seq.sqlite3"
+    eng = Engine(db)
+    a = eng.ensure_entity("organization", "Alpha", identifier="id-a")
+    b = eng.ensure_entity("organization", "Beta", identifier="id-b")
+    # Rowid 1 has higher sequence (2 = same_entity); rowid 2 has lower sequence (1 = distinct_entities).
+    eng.conn.execute(
+        "INSERT INTO adjudications(adjudication_pk, entity_pk_a, entity_pk_b, decision, "
+        "decided_by, decided_at, sequence) VALUES ('p1', ?, ?, 'same_entity', 'r2', 't2', 2)",
+        (a, b))
+    eng.conn.execute(
+        "INSERT INTO adjudications(adjudication_pk, entity_pk_a, entity_pk_b, decision, "
+        "decided_by, decided_at, sequence) VALUES ('p2', ?, ?, 'distinct_entities', 'r1', 't1', 1)",
+        (a, b))
+    eng.commit()
+    closure, conflicts = webapp._same_entity_closure(eng.conn, a)
+    assert conflicts == []
+    assert closure == eng.same_entity_pks(a) == {a, b}
