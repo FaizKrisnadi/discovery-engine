@@ -19,8 +19,11 @@ from __future__ import annotations
 
 import html
 import json
+import re
 import sqlite3
+from contextlib import closing
 from pathlib import Path
+from urllib.parse import unquote
 
 import sys
 
@@ -50,11 +53,12 @@ def _ro_conn(db_path: Path | None = None) -> sqlite3.Connection:
 
 def _same_entity_closure(conn: sqlite3.Connection, entity_pk: str) -> tuple[set[str], list[dict]]:
     """Read-only transitive closure with the engine's conservative policy:
-    latest-decision-per-pair (rowid order); conflicting operative decisions
-    are reported and cause a no-merge. Never writes."""
+    latest-decision-per-pair (sequence/rowid order); conflicting operative
+    decisions are reported and cause a no-merge. Never writes."""
     operative: dict[frozenset, str] = {}
-    for rowid, a, b, d in conn.execute(
-            "SELECT rowid, entity_pk_a, entity_pk_b, decision FROM adjudications ORDER BY rowid"):
+    for a, b, d in conn.execute(
+            "SELECT entity_pk_a, entity_pk_b, decision FROM adjudications "
+            "ORDER BY COALESCE(sequence, 0), rowid"):
         operative[frozenset((a, b))] = d
     same: dict[str, set[str]] = {}
     distinct: set[frozenset] = set()
@@ -254,19 +258,98 @@ DIMENSIONS = {
 }
 
 
+def _attempt_note(att_json: str | None) -> str:
+    if not att_json:
+        return "-"
+    try:
+        atts = json.loads(att_json)
+    except json.JSONDecodeError:
+        return "-"
+    if isinstance(atts, list) and atts and isinstance(atts[0], dict):
+        return str(atts[0].get("note") or atts[0].get("error") or atts[0].get("outcome") or "-")
+    return "-"
+
+
+def _case_access_failures(conn: sqlite3.Connection, epk: str, case_name: str) -> list[tuple]:
+    """Return preserved access failures/limits scoped to one case: sources
+    directly cited by this case's claims, plus unclaimed failed fetches
+    recorded by the same ingest script that do not specifically match a
+    different project ingested by that script."""
+    direct_refs = {r[0] for r in conn.execute(
+        """SELECT DISTINCT s.source_ref FROM sources s
+           JOIN observations o ON o.source_pk = s.source_pk
+           JOIN claims c ON c.observation_pk = o.obs_pk
+           WHERE c.subject_pk = ? OR c.object_pk = ?""", (epk, epk))}
+    all_claimed_refs = {r[0] for r in conn.execute(
+        """SELECT DISTINCT s.source_ref FROM sources s
+           JOIN observations o ON o.source_pk = s.source_pk
+           JOIN claims c ON c.observation_pk = o.obs_pk""")}
+    case_scripts = {r[0] for r in conn.execute(
+        """SELECT DISTINCT ir.script FROM claims c
+           JOIN ingest_runs ir ON ir.run_id = c.ingested_run
+           WHERE (c.subject_pk = ? OR c.object_pk = ?) AND ir.script IS NOT NULL""",
+        (epk, epk))}
+    script_refs: dict[str, set[str]] = {}
+    script_projects: dict[str, set[str]] = {}
+    if case_scripts:
+        placeholders = ",".join("?" * len(case_scripts))
+        params = tuple(case_scripts)
+        for ref, scr in conn.execute(
+                f"""SELECT DISTINCT se.source_ref, ir.script FROM source_events se
+                    JOIN ingest_runs ir ON ir.run_id = se.run_id
+                    WHERE ir.script IN ({placeholders})""", params):
+            script_refs.setdefault(ref, set()).add(scr)
+        for pname, scr in conn.execute(
+                f"""SELECT DISTINCT e.name, ir.script FROM claims c
+                    JOIN entities e ON e.entity_pk = c.subject_pk
+                    JOIN ingest_runs ir ON ir.run_id = c.ingested_run
+                    WHERE e.entity_type = 'project' AND ir.script IN ({placeholders})""",
+                params):
+            script_projects.setdefault(scr, set()).add(pname)
+
+    def _toks(text: str) -> set[str]:
+        return {t for t in re.split(r"[^a-z0-9]+", (text or "").lower()) if len(t) >= 3}
+
+    my_toks = _toks(case_name)
+    rows = conn.execute(
+        """SELECT source_ref, publisher, access_status, retrieval_attempts_json FROM sources
+           WHERE access_status IN ('missing','failed','notice_page','not_fetched')
+           GROUP BY source_ref
+           ORDER BY source_ref""").fetchall()
+    out = []
+    for row in rows:
+        ref, pub, _st, _att = row
+        if ref in direct_refs:
+            out.append(row)
+            continue
+        if ref in all_claimed_refs:
+            continue
+        scrs = script_refs.get(ref)
+        if not scrs:
+            continue
+        hay = f"{ref} {pub or ''}".lower()
+        my_hit = any(t in hay for t in my_toks)
+        other_names = {p for scr in scrs for p in script_projects.get(scr, ()) if p != case_name}
+        other_hit = any(any(t in hay for t in (_toks(on) - my_toks)) for on in other_names)
+        if my_hit or not other_hit:
+            out.append(row)
+    return out
+
+
 # ---------------- routes ----------------
 
 def route_home() -> tuple[int, str, str]:
     try:
-        conn = _ro_conn()
+        cm = closing(_ro_conn())
     except FileNotFoundError:
         return route_db_missing()
-    projects = conn.execute(
-        "SELECT name, identifier FROM entities WHERE entity_type='project' "
-        "AND identifier LIKE 'engine-case:%' ORDER BY name").fetchall()
-    n_orgs = conn.execute("SELECT COUNT(*) FROM entities WHERE entity_type='organization'").fetchone()[0]
-    n_claims = conn.execute("SELECT COUNT(*) FROM claims").fetchone()[0]
-    n_sources = conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0]
+    with cm as conn:
+        projects = conn.execute(
+            "SELECT name, identifier FROM entities WHERE entity_type='project' "
+            "AND identifier LIKE 'engine-case:%' ORDER BY name").fetchall()
+        n_orgs = conn.execute("SELECT COUNT(*) FROM entities WHERE entity_type='organization'").fetchone()[0]
+        n_claims = conn.execute("SELECT COUNT(*) FROM claims").fetchone()[0]
+        n_sources = conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0]
     items = "".join(f"<li><a href='/case/{_esc(n)}'>{_esc(n)}</a> "
                     f"<a href='/involved/{_esc(n)}'>[who is involved?]</a> "
                     f"<span class='tag'>{_esc(i)}</span></li>" for n, i in projects) or \
@@ -280,18 +363,18 @@ def route_home() -> tuple[int, str, str]:
 <p>Follow a case through <b>finance → ownership/energy → status over time</b>; every claim
 links to its exact provenance. Unknowns are shown as unknowns; contradictions are shown
 unresolved.</p>"""
-    conn.close()
     return _page("Home", body)
 
 
 def route_cases() -> tuple[int, str, str]:
     try:
-        conn = _ro_conn()
+        cm = closing(_ro_conn())
     except FileNotFoundError:
         return route_db_missing()
-    rows = conn.execute(
-        "SELECT name, identifier, identity_status FROM entities "
-        "WHERE entity_type='project' ORDER BY name").fetchall()
+    with cm as conn:
+        rows = conn.execute(
+            "SELECT name, identifier, identity_status FROM entities "
+            "WHERE entity_type='project' ORDER BY name").fetchall()
     if not rows:
         return _page("Cases", "<div class='empty'>No projects ingested yet. Run "
                               "<code>scripts/engine_ingest.py</code> and reload.</div>")
@@ -303,38 +386,40 @@ def route_cases() -> tuple[int, str, str]:
 
 def route_case(name: str) -> tuple[int, str, str]:
     try:
-        conn = _ro_conn()
+        cm = closing(_ro_conn())
     except FileNotFoundError:
         return route_db_missing()
-    row = conn.execute(
-        "SELECT entity_pk, identifier, identity_status, scope FROM entities "
-        "WHERE entity_type='project' AND name=? ORDER BY (identifier IS NULL) LIMIT 1",
-        (name,)).fetchone()
-    if not row:
+    with cm as conn:
+        row = conn.execute(
+            "SELECT entity_pk, identifier, identity_status, scope FROM entities "
+            "WHERE entity_type='project' AND name=? ORDER BY (identifier IS NULL) LIMIT 1",
+            (name,)).fetchone()
+        if not row:
             return route_not_found(f"case '{name}'")
-    epk, ident, idstatus, scope = row
-    tl_all, superseded_count = _dedupe(_claim_rows(conn, epk))
-    tl, tl_sup_hist = _split_superseded(tl_all)
-    superseded_rows = tl_sup_hist
-    superseded = superseded_count
-    contra = conn.execute(
-        """SELECT DISTINCT co.group_pk, co.claim_pk, co.kind, co.scope_note
-           FROM contradictions co JOIN claims c ON c.claim_pk=co.claim_pk
-           WHERE c.subject_pk=? OR c.object_pk=?""", (epk, epk)).fetchall()
-    contra_by_claim = {c: (g, k, n) for g, c, k, n in contra}
-    ev = conn.execute(
-        """SELECT re.ts, re.outcome, COUNT(*) FROM retrieval_events re
-           WHERE re.source_ref IN (SELECT DISTINCT s.source_ref FROM sources s
-             JOIN observations o ON o.source_pk=s.source_pk
-             JOIN claims c ON c.observation_pk=o.obs_pk WHERE c.subject_pk=?)
-           GROUP BY re.ts, re.outcome ORDER BY re.ts""", (epk,)).fetchall()
-    snaps = conn.execute(
-        """SELECT s.source_ref, s.version_index, s.raw_checksum, s.snapshot_path,
-                  s.raw_retention, s.checksum_basis FROM sources s
-           WHERE s.source_ref IN (SELECT DISTINCT source_ref FROM sources s2
-             JOIN observations o ON o.source_pk=s2.source_pk
-             JOIN claims c ON c.observation_pk=o.obs_pk WHERE c.subject_pk=?)
-           ORDER BY s.source_ref, s.version_index""", (epk,)).fetchall()
+        epk, ident, idstatus, scope = row
+        tl_all, superseded_count = _dedupe(_claim_rows(conn, epk))
+        tl, tl_sup_hist = _split_superseded(tl_all)
+        superseded_rows = tl_sup_hist
+        superseded = superseded_count
+        contra = conn.execute(
+            """SELECT DISTINCT co.group_pk, co.claim_pk, co.kind, co.scope_note
+               FROM contradictions co JOIN claims c ON c.claim_pk=co.claim_pk
+               WHERE c.subject_pk=? OR c.object_pk=?""", (epk, epk)).fetchall()
+        contra_by_claim = {c: (g, k, n) for g, c, k, n in contra}
+        ev = conn.execute(
+            """SELECT re.ts, re.outcome, COUNT(*) FROM retrieval_events re
+               WHERE re.source_ref IN (SELECT DISTINCT s.source_ref FROM sources s
+                 JOIN observations o ON o.source_pk=s.source_pk
+                 JOIN claims c ON c.observation_pk=o.obs_pk WHERE c.subject_pk=?)
+               GROUP BY re.ts, re.outcome ORDER BY re.ts""", (epk,)).fetchall()
+        snaps = conn.execute(
+            """SELECT s.source_ref, s.version_index, s.raw_checksum, s.snapshot_path,
+                      s.raw_retention, s.checksum_basis FROM sources s
+               WHERE s.source_ref IN (SELECT DISTINCT source_ref FROM sources s2
+                 JOIN observations o ON o.source_pk=s2.source_pk
+                 JOIN claims c ON c.observation_pk=o.obs_pk WHERE c.subject_pk=?)
+               ORDER BY s.source_ref, s.version_index""", (epk,)).fetchall()
+        fails = _case_access_failures(conn, epk, name)
 
     parts = [f"<h1>Case: {_esc(name)}</h1>"
              f"<p><a href='/involved/{_esc(name)}'>Who is involved? — role view (developer, owner/investor, lender, operator, electricity supplier/PPA counterparty, tenant)</a></p>"
@@ -372,15 +457,11 @@ def route_case(name: str) -> tuple[int, str, str]:
             for t, o, c in ev) + "</table>")
     else:
         parts.append("<div class='empty'>No retrieval events recorded.</div>")
-    fails = conn.execute(
-        """SELECT source_ref, publisher, access_status, retrieval_attempts_json FROM sources
-           WHERE access_status IN ('missing','failed','notice_page','not_fetched')
-           GROUP BY source_ref""").fetchall()
     parts.append("<h2>access failures &amp; limits (preserved)</h2>")
     if fails:
         parts.append("<table><tr><th>source</th><th>publisher</th><th>status</th><th>attempt notes</th></tr>"
                      + "".join(
-            f"<tr><td>{_esc(r[:70])}</td><td>{_esc(p)}</td><td><span class='tag'>{_esc(st)}</span></td><td>{_esc((json.loads(att)[0].get('note') if json.loads(att) else '-') if att else '-')}</td></tr>"
+            f"<tr><td>{_esc(r[:70])}</td><td>{_esc(p)}</td><td><span class='tag'>{_esc(st)}</span></td><td>{_esc(_attempt_note(att))}</td></tr>"
             for r, p, st, att in fails) + "</table>")
     else:
         parts.append("<div class='empty'>No access failures recorded.</div>")
@@ -390,19 +471,18 @@ def route_case(name: str) -> tuple[int, str, str]:
         f"<tr><td>{_esc(ref)[:70]}</td><td>v{_esc(vi)}</td><td><code>{_esc(ck)[:16]}</code></td>"
         f"<td>{_esc(basis)}</td><td>{_esc(ret)}</td><td>{_esc(Path(sp).name if sp else '-')}</td></tr>"
         for ref, vi, ck, sp, ret, basis in snaps) + "</table>")
-    conn.close()
     return _page(f"Case {name}", "".join(parts))
 
 
 def route_orgs() -> tuple[int, str, str]:
     try:
-        conn = _ro_conn()
+        cm = closing(_ro_conn())
     except FileNotFoundError:
         return route_db_missing()
-    rows = conn.execute(
-        "SELECT entity_pk, name, identifier, identity_status, scope FROM entities "
-        "WHERE entity_type='organization' ORDER BY name, scope LIMIT 200").fetchall()
-    conn.close()
+    with cm as conn:
+        rows = conn.execute(
+            "SELECT entity_pk, name, identifier, identity_status, scope FROM entities "
+            "WHERE entity_type='organization' ORDER BY name, scope LIMIT 200").fetchall()
     if not rows:
         return _page("Organizations", "<div class='empty'>No organizations ingested yet.</div>")
     body = ("<h2>Organizations (name-only entities are source-scoped)</h2>"
@@ -417,28 +497,39 @@ def route_orgs() -> tuple[int, str, str]:
 
 def route_org(pk: str) -> tuple[int, str, str]:
     try:
-        conn = _ro_conn()
+        cm = closing(_ro_conn())
     except FileNotFoundError:
         return route_db_missing()
-    row = conn.execute(
-        "SELECT name, identifier, identity_status, scope FROM entities WHERE entity_pk=?",
-        (pk,)).fetchone()
-    if not row:
+    with cm as conn:
+        row = conn.execute(
+            "SELECT name, identifier, identity_status, scope FROM entities WHERE entity_pk=?",
+            (pk,)).fetchone()
+        if not row:
             return route_not_found(f"organization {pk[:12]}…")
-    name, identifier, idstatus, scope = row
-    closure, conflicts = _same_entity_closure(conn, pk)
-    names = [r[0] for r in conn.execute(
-        f"SELECT DISTINCT name FROM entities WHERE entity_pk IN ({','.join('?'*len(closure))})",
-        tuple(closure))]
-    aliases = conn.execute(
-        f"SELECT alias, status FROM entity_aliases WHERE entity_pk IN ({','.join('?'*len(closure))})",
-        tuple(closure)).fetchall()
-    claims = []
-    sup_total = 0
-    for cpk in closure:
-        rows, sup = _dedupe(_claim_rows(conn, cpk))
-        claims.extend(rows)
-        sup_total += sup
+        name, identifier, idstatus, scope = row
+        closure, conflicts = _same_entity_closure(conn, pk)
+        names = [r[0] for r in conn.execute(
+            f"SELECT DISTINCT name FROM entities WHERE entity_pk IN ({','.join('?'*len(closure))})",
+            tuple(closure))]
+        aliases = conn.execute(
+            f"SELECT alias, status FROM entity_aliases WHERE entity_pk IN ({','.join('?'*len(closure))})",
+            tuple(closure)).fetchall()
+        claims = []
+        sup_total = 0
+        for cpk in closure:
+            rows, sup = _dedupe(_claim_rows(conn, cpk))
+            claims.extend(rows)
+            sup_total += sup
+        # identity candidates: all adjudications involving ANY same-named entity
+        # across scopes (the homonym question is about the name, not one scope)
+        hist = conn.execute(
+            """SELECT a.sequence, a.decision, a.decided_by, a.decided_at, e1.name, e2.name
+               FROM adjudications a
+               JOIN entities e1 ON e1.entity_pk=a.entity_pk_a
+               JOIN entities e2 ON e2.entity_pk=a.entity_pk_b
+               WHERE (e1.name = ? AND e1.entity_type = 'organization')
+                  OR (e2.name = ? AND e2.entity_type = 'organization')
+               ORDER BY COALESCE(a.sequence, 0), a.rowid""", (name, name)).fetchall()
     claims.sort(key=lambda r: r["claim_time"] or "9999")
     parts = [f"<h1>Organization: {_esc(name)}</h1>",
              f"<p><span class='tag'>identity status: {_esc(idstatus)}</span>"
@@ -453,16 +544,6 @@ def route_org(pk: str) -> tuple[int, str, str]:
     if aliases:
         parts.append("<p>aliases: " + " ".join(
             f"<span class='tag'>{_esc(a)} ({_esc(st)})</span>" for a, st in aliases) + "</p>")
-    # identity candidates: all adjudications involving ANY same-named entity
-    # across scopes (the homonym question is about the name, not one scope)
-    hist = conn.execute(
-        """SELECT a.sequence, a.decision, a.decided_by, a.decided_at, e1.name, e2.name
-           FROM adjudications a
-           JOIN entities e1 ON e1.entity_pk=a.entity_pk_a
-           JOIN entities e2 ON e2.entity_pk=a.entity_pk_b
-           WHERE (e1.name = ? AND e1.entity_type = 'organization')
-              OR (e2.name = ? AND e2.entity_type = 'organization')
-           ORDER BY COALESCE(a.sequence, -a.rowid)""", (name, name)).fetchall()
     if hist:
         parts.append("<h2>adjudication history (append-only, latest wins)</h2>"
                      "<table><tr><th>seq</th><th>decision</th><th>between</th>"
@@ -472,39 +553,37 @@ def route_org(pk: str) -> tuple[int, str, str]:
             for sq, d, by, da, n1, n2 in hist) + "</table>")
     parts.append(f"<h2>claims mentioning this identity ({len(claims)} distinct, "
                  f"{sup_total} superseded variants preserved)</h2>" + _claims_table(claims))
-    conn.close()
     return _page(f"Org {name}", "".join(parts))
 
 
 def route_claim(pk: str) -> tuple[int, str, str]:
     try:
-        conn = _ro_conn()
+        cm = closing(_ro_conn())
     except FileNotFoundError:
         return route_db_missing()
-    row = conn.execute(
-        """SELECT c.predicate, c.object_literal, c.object_pk, c.claim_time, c.time_precision,
-                  c.certainty, c.review_status, c.evidence_kind, c.unit, c.grain,
-                  o.quote, o.locator, o.verified_against_raw, o.extractor_version,
-                  s.source_ref, s.version_index, s.publisher, s.license, s.access_status,
-                  s.raw_checksum, s.checksum_basis, s.snapshot_path, s.raw_retention,
-                  s.document_date, e1.name, e2.name, s.source_pk
-           FROM claims c JOIN observations o ON o.obs_pk=c.observation_pk
-           JOIN sources s ON s.source_pk=o.source_pk
-           JOIN entities e1 ON e1.entity_pk=c.subject_pk
-           LEFT JOIN entities e2 ON e2.entity_pk=c.object_pk
-           WHERE c.claim_pk=?""", (pk,)).fetchone()
-    if not row:
-        conn.close()
-        return route_not_found(f"claim {pk[:12]}…")
-    (pred, olit, opk, t, prec, cert, rev, kind, unit, grain, quote, loc, ver, exv,
-     sref, svi, pub, lic, acc, rck, basis, snap, ret, ddate, sname, oname, spk) = row
-    sup = conn.execute(
-        "SELECT superseding_claim_pk, basis, recorded_by, recorded_at FROM supersessions "
-        "WHERE superseded_claim_pk=? AND status='active'", (pk,)).fetchone()
-    sup_history = conn.execute(
-        "SELECT superseded_claim_pk, basis, recorded_at FROM supersessions "
-        "WHERE superseding_claim_pk=? ORDER BY recorded_at", (pk,)).fetchall()
-    conn.close()
+    with cm as conn:
+        row = conn.execute(
+            """SELECT c.predicate, c.object_literal, c.object_pk, c.claim_time, c.time_precision,
+                      c.certainty, c.review_status, c.evidence_kind, c.unit, c.grain,
+                      o.quote, o.locator, o.verified_against_raw, o.extractor_version,
+                      s.source_ref, s.version_index, s.publisher, s.license, s.access_status,
+                      s.raw_checksum, s.checksum_basis, s.snapshot_path, s.raw_retention,
+                      s.document_date, e1.name, e2.name, s.source_pk
+               FROM claims c JOIN observations o ON o.obs_pk=c.observation_pk
+               JOIN sources s ON s.source_pk=o.source_pk
+               JOIN entities e1 ON e1.entity_pk=c.subject_pk
+               LEFT JOIN entities e2 ON e2.entity_pk=c.object_pk
+               WHERE c.claim_pk=?""", (pk,)).fetchone()
+        if not row:
+            return route_not_found(f"claim {pk[:12]}…")
+        (pred, olit, opk, t, prec, cert, rev, kind, unit, grain, quote, loc, ver, exv,
+         sref, svi, pub, lic, acc, rck, basis, snap, ret, ddate, sname, oname, spk) = row
+        sup = conn.execute(
+            "SELECT superseding_claim_pk, basis, recorded_by, recorded_at FROM supersessions "
+            "WHERE superseded_claim_pk=? AND status='active'", (pk,)).fetchone()
+        sup_history = conn.execute(
+            "SELECT superseded_claim_pk, basis, recorded_at FROM supersessions "
+            "WHERE superseding_claim_pk=? ORDER BY recorded_at", (pk,)).fetchall()
     if sup:
         sup_html = (f"<div class='err'>This claim is SUPERSEDED and is NOT current. "
                     f"Superseded by <a href='/claim/{_esc(sup[0])}'>{_esc(sup[0][:16])}…</a> "
@@ -567,141 +646,134 @@ ORG_LEVEL_ROLES = ("Owner / investor (project level)",)
 
 def route_involved(name: str) -> tuple[int, str, str]:
     try:
-        conn = _ro_conn()
+        cm = closing(_ro_conn())
     except FileNotFoundError:
         return route_db_missing()
-    row = conn.execute(
-        """SELECT entity_pk, name, identifier, identity_status FROM entities
-           WHERE entity_type='project' AND name=?
-           ORDER BY (identifier IS NULL), entity_pk LIMIT 1""", (name,)).fetchone()
-    if not row:
-        conn.close()
-        return route_not_found(f"case '{name}'")
-    epk = row[0]
-    all_rows, _ = _dedupe(_claim_rows(conn, epk))
-    current = [r for r in all_rows if not r.get("superseded_by")]
-    superseded = [r for r in all_rows if r.get("superseded_by")]
+    with cm as conn:
+        row = conn.execute(
+            """SELECT entity_pk, name, identifier, identity_status FROM entities
+               WHERE entity_type='project' AND name=?
+               ORDER BY (identifier IS NULL), entity_pk LIMIT 1""", (name,)).fetchone()
+        if not row:
+            return route_not_found(f"case '{name}'")
+        epk = row[0]
+        all_rows, _ = _dedupe(_claim_rows(conn, epk))
+        current = [r for r in all_rows if not r.get("superseded_by")]
+        superseded = [r for r in all_rows if r.get("superseded_by")]
 
-    # operator-linked org-level claims (e.g., ownership of the operator)
-    op_pks = [r["object_pk"] for r in current
-              if r["predicate"] in ("HAS_OPERATOR", "HAS_SPONSOR") and r["object_pk"]]
-    org_claims, name_bridge = [], []
-    op_names = set()
-    for opk in op_pks:
-        nm = conn.execute("SELECT name FROM entities WHERE entity_pk=?", (opk,)).fetchone()
-        if nm:
-            op_names.add(nm[0])
-    for nm in op_names:
-        # NAME-MATCH bridge across scoped entities: the operator's name may map
-        # to several scoped entity rows (unadjudicated). Claims are pulled by
-        # name and every row is labelled with the unadjudicated caveat.
-        for r in _dedupe(_claim_rows_by_org_name(conn, nm,
-                predicate="HAS_OWNER_REPORTED"))[0]:
-            if not r.get("superseded_by"):
-                org_claims.append(r)
-                name_bridge.append((r["claim_pk"], nm))
+        # operator-linked org-level claims (e.g., ownership of the operator)
+        op_pks = [r["object_pk"] for r in current
+                  if r["predicate"] in ("HAS_OPERATOR", "HAS_SPONSOR") and r["object_pk"]]
+        org_claims, name_bridge = [], []
+        op_names = set()
+        for opk in op_pks:
+            nm = conn.execute("SELECT name FROM entities WHERE entity_pk=?", (opk,)).fetchone()
+            if nm:
+                op_names.add(nm[0])
+        for nm in op_names:
+            # NAME-MATCH bridge across scoped entities: the operator's name may map
+            # to several scoped entity rows (unadjudicated). Claims are pulled by
+            # name and every row is labelled with the unadjudicated caveat.
+            for r in _dedupe(_claim_rows_by_org_name(conn, nm,
+                    predicate="HAS_OWNER_REPORTED"))[0]:
+                if not r.get("superseded_by"):
+                    org_claims.append(r)
+                    name_bridge.append((r["claim_pk"], nm))
 
-    parts = [f"<h1>Who is involved? — {_esc(name)}</h1>"
-             f"<p class='unknown'>Roles are shown <b>only where recorded claims exist</b>, each "
-             f"with its exact quote, source version, date and review status. An empty role means "
-             f"<b>unknown — not evidence of absence</b>. No tenants, corporate control, physical "
-             f"supply or AI workloads are inferred from names or promotional language. All content "
-             f"is AI-generated and unreviewed.</p>"]
+        parts = [f"<h1>Who is involved? — {_esc(name)}</h1>"
+                 f"<p class='unknown'>Roles are shown <b>only where recorded claims exist</b>, each "
+                 f"with its exact quote, source version, date and review status. An empty role means "
+                 f"<b>unknown — not evidence of absence</b>. No tenants, corporate control, physical "
+                 f"supply or AI workloads are inferred from names or promotional language. All content "
+                 f"is AI-generated and unreviewed.</p>"]
 
-    def render_role(label, rows, note=""):
-        out = f"<h2>{_esc(label)}</h2>"
-        if not rows:
-            return out + ("<div class='empty'>No claims recorded for this role — "
-                          "<b>unknown</b> (not evidence that no such party exists).</div>")
-        out += f"<p><small>{_esc(note)}</small></p>" if note else ""
-        trs = []
-        for r in rows:
-            who = r["object_name"] or r["object_literal"] or ""
-            role_dir = ""
-            if r["predicate"] == "HAS_OFFTAKER":
-                role_dir = "<span class='tag'>direction: offtaker = BUYER of PPA output (not a supplier)</span>"
-            if r["predicate"] == "HAS_PPA_COUNTERPARTY":
-                role_dir = "<span class='tag'>direction: PPA counterparty (utility)</span>"
-            if "VPPA" in (r["quote"] or "") or "VPPA" in (r["object_literal"] or ""):
-                role_dir += " <span class='tag'>VPPA = financial contract, not physical supply</span>"
-            date = r["claim_time"] or "date unknown"
-            trs.append(
-                f"<tr><td><b>{_esc(who)[:120]}</b>"
-                f"<br><span class='tag'>{_esc(r['predicate'])}</span>{role_dir}"
-                f"<br><span class='quote'>{_esc(r['quote'])[:240]}</span>"
-                f"<br><span class='tag'>claim date: {_esc(date)}</span>"
-                f"<span class='tag'>certainty: {_esc(r['certainty'])}</span>"
-                f"<span class='tag'>review: {_esc(r['review_status'])} (unreviewed)</span></td>"
-                f"<td>{_esc(r['publisher'])} v{_esc(r['source_version'])} "
-                f"<span class='tag'>{_esc(r['access_status'])}</span><br>"
-                f"<small>{_esc(r['source_ref'])[:80]}</small><br>"
-                f"<a href='/claim/{_esc(r['claim_pk'])}'>full provenance →</a></td></tr>")
-        return out + "<table><tr><th>party (as recorded)</th><th>provenance</th></tr>" + "".join(trs) + "</table>"
+        def render_role(label, rows, note=""):
+            out = f"<h2>{_esc(label)}</h2>"
+            if not rows:
+                return out + ("<div class='empty'>No claims recorded for this role — "
+                              "<b>unknown</b> (not evidence that no such party exists).</div>")
+            out += f"<p><small>{_esc(note)}</small></p>" if note else ""
+            trs = []
+            for r in rows:
+                who = r["object_name"] or r["object_literal"] or ""
+                role_dir = ""
+                if r["predicate"] == "HAS_OFFTAKER":
+                    role_dir = "<span class='tag'>direction: offtaker = BUYER of PPA output (not a supplier)</span>"
+                if r["predicate"] == "HAS_PPA_COUNTERPARTY":
+                    role_dir = "<span class='tag'>direction: PPA counterparty (utility)</span>"
+                if "VPPA" in (r["quote"] or "") or "VPPA" in (r["object_literal"] or ""):
+                    role_dir += " <span class='tag'>VPPA = financial contract, not physical supply</span>"
+                date = r["claim_time"] or "date unknown"
+                trs.append(
+                    f"<tr><td><b>{_esc(who)[:120]}</b>"
+                    f"<br><span class='tag'>{_esc(r['predicate'])}</span>{role_dir}"
+                    f"<br><span class='quote'>{_esc(r['quote'])[:240]}</span>"
+                    f"<br><span class='tag'>claim date: {_esc(date)}</span>"
+                    f"<span class='tag'>certainty: {_esc(r['certainty'])}</span>"
+                    f"<span class='tag'>review: {_esc(r['review_status'])} (unreviewed)</span></td>"
+                    f"<td>{_esc(r['publisher'])} v{_esc(r['source_version'])} "
+                    f"<span class='tag'>{_esc(r['access_status'])}</span><br>"
+                    f"<small>{_esc(r['source_ref'])[:80]}</small><br>"
+                    f"<a href='/claim/{_esc(r['claim_pk'])}'>full provenance →</a></td></tr>")
+            return out + "<table><tr><th>party (as recorded)</th><th>provenance</th></tr>" + "".join(trs) + "</table>"
 
-    ENERGY_PREDS = {"HAS_PPA_COUNTERPARTY", "HAS_OFFTAKER", "HAS_UTILITY_CONNECTION"}
-    for label, preds, note in ROLE_MAP:
-        rows = [r for r in current if r["predicate"] in preds]
-        if label in ORG_LEVEL_ROLES:
-            rows = rows + org_claims
-        note_full = note
-        if label in ORG_LEVEL_ROLES and name_bridge:
-            note_full = ("IDENTITY CAVEAT: owner claims are joined to the operator BY NAME across "
-                         "scoped entities (unadjudicated — see the org pages). " + note)
-        parts.append(render_role(label, rows, note_full))
-        if label.startswith("Electricity"):
-            # same-operator fallback: energy claims on SIBLING projects of the
-            # same operator, explicitly NOT established as this asset's supply
-            sib = []
-            seen_subjects = set()
-            op_names = {r["object_name"] for r in current
-                        if r["predicate"] in ("HAS_OPERATOR", "HAS_SPONSOR") and r["object_name"]}
-            for r in current:  # collect sibling project pks via operator org claims
-                pass
-            for r in all_rows:  # include superseded-searchable universe: sibling pks
-                pass
-            # find sibling projects sharing the operator name
-            sib_pks = set()
-            for (spk,) in conn.execute(
-                    """SELECT DISTINCT c.subject_pk FROM claims c
-                       JOIN observations o ON o.obs_pk=c.observation_pk
-                       JOIN sources s ON s.source_pk=o.source_pk
-                       JOIN entities e2 ON e2.entity_pk=c.object_pk
-                       WHERE c.predicate IN ('HAS_OFFTAKER','HAS_PPA_SIGNED','HAS_PPA_COUNTERPARTY')
-                       AND e2.name IN (SELECT DISTINCT name FROM entities WHERE entity_pk IN
-                         (SELECT object_pk FROM claims WHERE predicate='HAS_OPERATOR'
-                          AND subject_pk=?)) AND c.subject_pk != ?""",
-                    (epk, epk)).fetchall():
-                sib_pks.add(spk)
-            for spk in sib_pks:
-                sname = conn.execute("SELECT name FROM entities WHERE entity_pk=?", (spk,)).fetchone()
-                sname = sname[0] if sname else spk
-                for r in _dedupe(_claim_rows(conn, spk))[0]:
-                    if r["predicate"] in ENERGY_PREDS | {"HAS_PPA_SIGNED"} and not r.get("superseded_by"):
-                        rr = dict(r)
-                        rr["sibling_project"] = sname
-                        sib.append(rr)
-            if sib:
-                trs = []
-                for r in sib:
-                    direction = ""
-                    if r["predicate"] == "HAS_OFFTAKER":
-                        direction = "<span class='tag'>direction: offtaker = BUYER of PPA output (not a supplier)</span>"
-                    trs.append(
-                        f"<tr><td><b>{_esc(r.get('sibling_project',''))}</b> (related project, same operator)"
-                        f"<br><code>{_esc(r['predicate'])}</code> — {_esc((r['object_name'] or r['object_literal'] or '')[:120])}{direction}"
-                        f"<br><span class='quote'>{_esc(r['quote'])[:200]}</span>"
-                        f"<br><span class='tag'>claim date: {_esc(r['claim_time'] or 'unknown')}</span>"
-                        f"<span class='tag'>certainty: {_esc(r['certainty'])}</span>"
-                        f"<span class='tag'>review: {_esc(r['review_status'])}</span></td>"
-                        f"<td>{_esc(r['publisher'])} v{_esc(r['source_version'])}<br>"
-                        f"<a href='/claim/{_esc(r['claim_pk'])}'>full provenance →</a></td></tr>")
-                parts.append("<h2>Electricity — related project, same operator (grain caveat)</h2>"
-                             "<div class='err'>The claims below belong to a RELATED project of the same "
-                             "operator. They are NOT established as this asset's electricity supply: "
-                             "a VPPA is a financial contract and an announcement is not operational "
-                             "delivery.</div>"
-                             "<table><tr><th>related-project claim</th><th>provenance</th></tr>"
-                             + "".join(trs) + "</table>")
+        ENERGY_PREDS = {"HAS_PPA_COUNTERPARTY", "HAS_OFFTAKER", "HAS_UTILITY_CONNECTION"}
+        for label, preds, note in ROLE_MAP:
+            rows = [r for r in current if r["predicate"] in preds]
+            if label in ORG_LEVEL_ROLES:
+                rows = rows + org_claims
+            note_full = note
+            if label in ORG_LEVEL_ROLES and name_bridge:
+                note_full = ("IDENTITY CAVEAT: owner claims are joined to the operator BY NAME across "
+                             "scoped entities (unadjudicated — see the org pages). " + note)
+            parts.append(render_role(label, rows, note_full))
+            if label.startswith("Electricity"):
+                # same-operator fallback: energy claims on SIBLING projects of the
+                # same operator, explicitly NOT established as this asset's supply
+                sib = []
+                # find sibling projects sharing the operator name
+                sib_pks = set()
+                for (spk,) in conn.execute(
+                        """SELECT DISTINCT c.subject_pk FROM claims c
+                           JOIN observations o ON o.obs_pk=c.observation_pk
+                           JOIN sources s ON s.source_pk=o.source_pk
+                           JOIN entities e2 ON e2.entity_pk=c.object_pk
+                           WHERE c.predicate IN ('HAS_OFFTAKER','HAS_PPA_SIGNED','HAS_PPA_COUNTERPARTY')
+                           AND e2.name IN (SELECT DISTINCT name FROM entities WHERE entity_pk IN
+                             (SELECT object_pk FROM claims WHERE predicate='HAS_OPERATOR'
+                              AND subject_pk=?)) AND c.subject_pk != ?""",
+                        (epk, epk)).fetchall():
+                    sib_pks.add(spk)
+                for spk in sib_pks:
+                    sname = conn.execute("SELECT name FROM entities WHERE entity_pk=?", (spk,)).fetchone()
+                    sname = sname[0] if sname else spk
+                    for r in _dedupe(_claim_rows(conn, spk))[0]:
+                        if r["predicate"] in ENERGY_PREDS | {"HAS_PPA_SIGNED"} and not r.get("superseded_by"):
+                            rr = dict(r)
+                            rr["sibling_project"] = sname
+                            sib.append(rr)
+                if sib:
+                    trs = []
+                    for r in sib:
+                        direction = ""
+                        if r["predicate"] == "HAS_OFFTAKER":
+                            direction = "<span class='tag'>direction: offtaker = BUYER of PPA output (not a supplier)</span>"
+                        trs.append(
+                            f"<tr><td><b>{_esc(r.get('sibling_project',''))}</b> (related project, same operator)"
+                            f"<br><code>{_esc(r['predicate'])}</code> — {_esc((r['object_name'] or r['object_literal'] or '')[:120])}{direction}"
+                            f"<br><span class='quote'>{_esc(r['quote'])[:200]}</span>"
+                            f"<br><span class='tag'>claim date: {_esc(r['claim_time'] or 'unknown')}</span>"
+                            f"<span class='tag'>certainty: {_esc(r['certainty'])}</span>"
+                            f"<span class='tag'>review: {_esc(r['review_status'])}</span></td>"
+                            f"<td>{_esc(r['publisher'])} v{_esc(r['source_version'])}<br>"
+                            f"<a href='/claim/{_esc(r['claim_pk'])}'>full provenance →</a></td></tr>")
+                    parts.append("<h2>Electricity — related project, same operator (grain caveat)</h2>"
+                                 "<div class='err'>The claims below belong to a RELATED project of the same "
+                                 "operator. They are NOT established as this asset's electricity supply: "
+                                 "a VPPA is a financial contract and an announcement is not operational "
+                                 "delivery.</div>"
+                                 "<table><tr><th>related-project claim</th><th>provenance</th></tr>"
+                                 + "".join(trs) + "</table>")
 
     sup_rows = [r for r in superseded]
     parts.append(_superseded_table(sup_rows))
@@ -709,14 +781,12 @@ def route_involved(name: str) -> tuple[int, str, str]:
                  "are unknown. In addition: no source consulted states this project's tenant or "
                  "customer; energy mix (where a PPA exists) is unstated; completeness of sources "
                  "is NOT asserted.</p>")
-    conn.close()
     # role matrix
     import importlib
     try:
         ra = importlib.import_module("discovery.role_matrix_data")
         matrix = ra.get_matrix()
         m = matrix.get(name)
-        parts.append(f"<p class='tag'>DEBUG matrix keys: {list(matrix.keys())}, name: {name}, m: {bool(m)}</p>")
         if m:
             parts.append("<h2>role matrix (source-to-screen audit)</h2>")
             parts.append("<table><tr><th>role</th><th>status</th></tr>")
@@ -741,15 +811,15 @@ def route_involved(name: str) -> tuple[int, str, str]:
 
 def route_sources() -> tuple[int, str, str]:
     try:
-        conn = _ro_conn()
+        cm = closing(_ro_conn())
     except FileNotFoundError:
         return route_db_missing()
-    rows = conn.execute(
-        """SELECT source_ref, MAX(version_index), publisher, access_status, checksum_basis,
-                  raw_retention, COUNT(*) FROM sources GROUP BY source_ref
-           ORDER BY source_ref LIMIT 200""").fetchall()
-    n_events = conn.execute("SELECT COUNT(*) FROM retrieval_events").fetchone()[0]
-    conn.close()
+    with cm as conn:
+        rows = conn.execute(
+            """SELECT source_ref, MAX(version_index), publisher, access_status, checksum_basis,
+                      raw_retention, COUNT(*) FROM sources GROUP BY source_ref
+               ORDER BY source_ref LIMIT 200""").fetchall()
+        n_events = conn.execute("SELECT COUNT(*) FROM retrieval_events").fetchone()[0]
     body = (f"<h2>Sources ({len(rows)} logical, {n_events} retrieval events)</h2>"
             "<table><tr><th>source_ref</th><th>versions</th><th>publisher</th>"
             "<th>access</th><th>checksum basis</th><th>retention</th></tr>" + "".join(
@@ -765,19 +835,19 @@ def route_search(q: str) -> tuple[int, str, str]:
         return _page("Search", "<div class='empty'>Type a query to search cases, organizations, "
                                "aliases and sources. Empty searches return nothing by design.</div>")
     try:
-        conn = _ro_conn()
+        cm = closing(_ro_conn())
     except FileNotFoundError:
         return route_db_missing()
-    like = f"%{q}%"
-    cases = conn.execute("SELECT name, identifier FROM entities WHERE entity_type='project' "
-                         "AND name LIKE ? LIMIT 20", (like,)).fetchall()
-    orgs = conn.execute("SELECT entity_pk, name, scope FROM entities WHERE entity_type='organization' "
-                        "AND name LIKE ? LIMIT 20", (like,)).fetchall()
-    aliases = conn.execute("SELECT alias, entity_pk, status FROM entity_aliases WHERE alias LIKE ? "
-                           "LIMIT 20", (like,)).fetchall()
-    srcs = conn.execute("SELECT DISTINCT source_ref, publisher FROM sources WHERE source_ref LIKE ? "
-                        "OR publisher LIKE ? LIMIT 20", (like, like)).fetchall()
-    conn.close()
+    with cm as conn:
+        like = f"%{q}%"
+        cases = conn.execute("SELECT name, identifier FROM entities WHERE entity_type='project' "
+                             "AND name LIKE ? LIMIT 20", (like,)).fetchall()
+        orgs = conn.execute("SELECT entity_pk, name, scope FROM entities WHERE entity_type='organization' "
+                            "AND name LIKE ? LIMIT 20", (like,)).fetchall()
+        aliases = conn.execute("SELECT alias, entity_pk, status FROM entity_aliases WHERE alias LIKE ? "
+                               "LIMIT 20", (like,)).fetchall()
+        srcs = conn.execute("SELECT DISTINCT source_ref, publisher FROM sources WHERE source_ref LIKE ? "
+                            "OR publisher LIKE ? LIMIT 20", (like, like)).fetchall()
     n = len(cases) + len(orgs) + len(aliases) + len(srcs)
     if n == 0:
         return _page("Search", f"<div class='empty'>No results for <b>{_esc(q)}</b> in the "
@@ -833,16 +903,16 @@ def dispatch(method: str, path: str, query: dict) -> tuple[int, str, str]:
     if path == "/search":
         return route_search(query.get("q", [""])[0])
     if path.startswith("/case/"):
-        return route_case(path[len("/case/"):])
+        return route_case(unquote(path[len("/case/"):]))
     if path.startswith("/org/"):
-        return route_org(path[len("/org/"):])
+        return route_org(unquote(path[len("/org/"):]))
     if path.startswith("/claim/"):
-        return route_claim(path[len("/claim/"):])
+        return route_claim(unquote(path[len("/claim/"):]))
     if path.startswith("/involved/"):
-        return route_involved(path[len("/involved/"):])
+        return route_involved(unquote(path[len("/involved/"):]))
     if path.startswith("/raw/"):
-        return route_raw(path[len("/raw/"):])
-    return route_not_found(path)
+        return route_raw(unquote(path[len("/raw/"):]))
+    return route_not_found(unquote(path))
 
 
 def route_raw(source_pk: str) -> tuple[int, str, bytes]:
@@ -851,13 +921,13 @@ def route_raw(source_pk: str) -> tuple[int, str, bytes]:
     HTML can never execute same-origin, with the resolved path enforced to
     stay inside the snapshots root (symlinks and outside paths rejected)."""
     try:
-        conn = _ro_conn()
+        cm = closing(_ro_conn())
     except FileNotFoundError:
         return route_db_missing()
-    row = conn.execute(
-        "SELECT snapshot_path, raw_checksum, raw_retention, source_ref FROM sources "
-        "WHERE source_pk=?", (source_pk,)).fetchall()
-    conn.close()
+    with cm as conn:
+        row = conn.execute(
+            "SELECT snapshot_path, raw_checksum, raw_retention, source_ref FROM sources "
+            "WHERE source_pk=?", (source_pk,)).fetchall()
     if not row:
         return route_not_found(f"source {source_pk[:12]}…")
     snap, ck, retention, ref = row[0]
@@ -870,7 +940,8 @@ def route_raw(source_pk: str) -> tuple[int, str, bytes]:
     # ENFORCED root confinement: resolved path (following symlinks) must sit
     # inside the snapshots root; outside paths are refused without reading.
     snap_root = Path(SNAP_ROOT).resolve()
-    resolved = Path(snap).resolve()
+    snap_path = Path(snap)
+    resolved = (ROOT / snap_path).resolve() if not snap_path.is_absolute() else snap_path.resolve()
     if snap_root not in resolved.parents:
         return 403, "text/html; charset=utf-8", (
             "<!doctype html><html><body><div class='err'>Refused: the snapshot path "
